@@ -1,4 +1,5 @@
 """按 UID 隔离的追加式本地归档。采集和补录只在工作进程的事件循环落盘。"""
+from calendar import monthrange
 from collections import Counter
 from datetime import datetime, timedelta
 import json
@@ -8,12 +9,46 @@ from pathlib import Path
 import uuid
 
 from . import events as E
-from . import report
+from . import report, watch
 
 LABELS = {"DANMU_MSG": "弹幕", "SEND_GIFT": "礼物", "SUPER_CHAT_MESSAGE": "醒目留言",
           "GUARD_BUY": "上舰", "LIKE_INFO_V3_CLICK": "点赞"}
 ROOM_ACTIVITY = frozenset(("弹幕", "礼物", "醒目留言", "上舰", "点赞"))
 PAGE_SIZE = 100
+
+
+def record_trend(period, now, start, end, day_counts, hours):
+    """北京时间。未到的时段留空，不把未来的记录数画成零。"""
+    if hours is not None:
+        return [[f"{h:02d}:00", hours[h] if start + timedelta(hours=h) <= now else None]
+                for h in range(24)]
+    since = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    if period == "本周":
+        days = 7
+    elif period == "本月":
+        days = monthrange(start.year, start.month)[1]
+    elif period == "自定义时间段":
+        days = (end-start).days + 1
+    else:
+        days = 14
+        start = since - timedelta(days=13)
+    # 长区间限制绘制点数，合并相邻日期并保留各段起止日期。
+    stride = max(1, math.ceil(days/42))
+    counts = Counter()
+    for age, count in day_counts.items():
+        offset = (since-start).days - age
+        if 0 <= offset < days:
+            counts[offset // stride] += count
+    trend = []
+    for offset in range(0, days, stride):
+        first = start + timedelta(days=offset)
+        size = min(days-offset, stride)
+        last = first + timedelta(days=size-1)
+        label = first.strftime("%m.%d")
+        if size > 1:
+            label += "–" + last.strftime("%m.%d")
+        trend.append([label, counts[offset // stride] if first <= since else None])
+    return trend
 
 
 def kind(e):
@@ -22,7 +57,7 @@ def kind(e):
         return "进房"
     if code.startswith("LIKE_INFO"):
         return "点赞"
-    return LABELS.get(code, "互动")
+    return LABELS.get(code, "其他互动")
 
 
 def describe(e):
@@ -145,10 +180,13 @@ class Library:
         now = datetime.now(E.TZ)
         since = now.replace(hour=0, minute=0, second=0, microsecond=0)
         today = int(since.timestamp() * 1000)
-        month = int(since.replace(day=1).timestamp() * 1000)
         period = options.get("range")
-        cutoff = {"今天": today, "本月": month, "近 7 天": today-6*86400000}.get(period, 0)
-        until = None
+        calendar = {"今天": "day", "本周": "week", "本月": "month"}.get(period)
+        cutoff, until = 0, None
+        start = end = since
+        if calendar:
+            start, end, _ = report.period_range(calendar, None, now)
+            cutoff, until = int(start.timestamp() * 1000), int(end.timestamp() * 1000) + 1
         if period == "自定义时间段":
             # 按北京时间取整日，用次日零点作为开区间右端，保留结束日最后一毫秒。
             try:
@@ -162,7 +200,8 @@ class Library:
         mode = options.get("kind")
         needle = str(options.get("search") or "").strip().casefold()
         totals, rooms, day_counts = Counter(), Counter(), Counter()
-        ranking = Counter()
+        ranking, visits = Counter(), Counter()
+        hours = Counter() if period == "今天" or (period == "自定义时间段" and start == end) else None
         room_choices = set()
         specific_kind = bool(mode and mode != "全部类型")
         selected = []
@@ -181,8 +220,7 @@ class Library:
                 continue
             # 房间选项按日期和类型生成，排行还要匹配所选房间和关键词。
             contributes = specific_kind or typ in ROOM_ACTIVITY
-            if contributes:
-                room_choices.add(room)
+            room_choices.add(room)
             if rid and room != rid:
                 continue
             if needle and needle not in " ".join((str(room), names.get(room, ""),
@@ -190,39 +228,44 @@ class Library:
                 continue
             if contributes:
                 ranking[room] += 1
-            totals[typ] += 1
+            if typ == "进房":
+                visits[room] += 1
+            totals[typ] += int(e.get("num") or 1) if typ == "点赞" and e.get("src") == "local" else 1
             totals[e["src"]] += 1
             rooms[room] += 1
             day_counts[(today-e["ts"]-1)//86400000 + 1] += 1
+            if hours is not None:
+                hours[(e["ts"]-cutoff)//3600000] += 1
             selected.append(e)
         spend = E.spend_summary(selected)
         count = len(selected)
         pages = max(1, (count + PAGE_SIZE-1)//PAGE_SIZE)
         page = max(1, min(pages, int(options.get("page") or 1)))
-        end = count - (page-1)*PAGE_SIZE
+        page_end = count - (page-1)*PAGE_SIZE
         items = []
-        for e in reversed(selected[max(0, end-PAGE_SIZE):end]):
+        for e in reversed(selected[max(0, page_end-PAGE_SIZE):page_end]):
             items.append([datetime.fromtimestamp(e["ts"]/1000, E.TZ).strftime("%Y-%m-%d %H:%M:%S"),
                           e["room"], names.get(e["room"]) or str(e["room"]), kind(e),
-                          describe(e), E.yuan_of(e), "补录" if e["src"] == "manual" else "实时",
+                          describe(e), E.yuan_of(e), "补录" if e["src"] == "manual" else "本机",
                           e.get("note", "")])
+        order = sorted(ranking, key=lambda r: (-ranking[r], r))
+        trend = record_trend(period, now, start, end, day_counts, hours) if until != 0 else []
         return dict(items=items, count=count, totals=totals, pages=pages, page=page,
                     today=day_counts[0], spend=spend, room_count=len(rooms),
-                    top=[[names.get(r) or str(r), n] for r, n in
-                         sorted(ranking.items(), key=lambda item: (-item[1], item[0]))],
-                    trend=[[(since-timedelta(days=d)).strftime("%m.%d"), day_counts[d]]
-                           for d in reversed(range(14))],
+                    top=[[names.get(r) or str(r), ranking[r]] for r in order], top_ids=order,
+                    visits=[[r, names.get(r) or str(r), visits[r]]
+                            for r in sorted(visits, key=lambda r: (-visits[r], r))],
+                    period=period or "全部时间", trend=trend,
+                    recent=[[(since-timedelta(days=d)).strftime("%m.%d"), day_counts[d]]
+                            for d in reversed(range(7))],
                     names={r: names.get(r) or str(r) for r in room_choices}, version=self._version)
 
-    def export(self, account, names, period):
+    def export(self, account, names, period, value=None):
         rows = [dict(e, _yuan=E.yuan_of(e)) for e in self.snapshot()]
         medals = {e["room"]: e["medal_name"] for e in rows if e.get("medal_name")
                   and e.get("medal_room") == e["room"]}
-        pages = report.render_pages(rows, account, names, self.uid, medal_names=medals)
-        folder = self.directory / "reports" / datetime.now(E.TZ).strftime("%Y%m%d-%H%M%S-%f")
-        folder.mkdir(parents=True, exist_ok=False)
-        for filename, html in pages.items():
-            with (folder / filename).open("x", encoding="utf-8") as out:
-                out.write(html)
-        suffix = {"year": "-year", "month": "-month"}.get(period, "")
-        return str(folder / ("live_report%s.html" % suffix))
+        now = datetime.now(E.TZ)
+        start, end, _ = report.period_range(period, value, now)
+        days, durations = watch.summary(self.directory, names, start, end or now, now)
+        return report.preview(rows, account, names, self.uid, period, value, medals,
+                              now=now, watch_days=days, durations=durations)

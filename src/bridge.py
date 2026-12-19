@@ -1,21 +1,37 @@
-"""CE 主线程适配器。只传递侧栏快照与当前登录代次，工作进程拥有采集连接。"""
+"""CE 主线程适配器。只转交本机确认的操作，不读取凭证。"""
 from collections import deque
 from datetime import datetime
 import json
 import os
 from pathlib import Path
+import sys
 import time
 
-from PySide6.QtCore import QObject, QEvent, QTimer, QProcess, QProcessEnvironment, QUrl
-from PySide6.QtGui import QDesktopServices, QIcon
+from PySide6.QtCore import QObject, QEvent, QTimer, QProcess, QProcessEnvironment
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QToolButton
 from ddm import plugins as api
-from .rooms import host_rooms
+from .rooms import host_rooms, SCOPES, eligible
+from .report import TZ
+from .watch import WatchTimer
 
 
 def root_path(entry):
     # CE 将 plugins_user 随数据目录迁移；下划线目录不被当作插件代码加载。
-    return str(Path(entry).resolve().parent.parent / "_ddtracker")
+    return str(Path(entry).resolve().parent.parent / "_ddtracker" / "local")
+
+
+def worker_program(program, env):
+    # Windows venv launchers insert a process between CE and the worker.
+    # Start the same interpreter directly with its venv identity so the
+    # worker can keep checking the actual host PID and watching its exit.
+    if (sys.platform == "win32" and not getattr(sys, "frozen", False)
+            and sys.prefix != sys.base_prefix and program == sys.executable):
+        base = getattr(sys, "_base_executable", None)
+        if base and Path(base).is_file() and Path(base) != Path(program):
+            env.insert("__PYVENV_LAUNCHER__", program)
+            return base
+    return program
 
 
 class Tracker(api.Plugin):
@@ -25,8 +41,10 @@ class Tracker(api.Plugin):
         self.bridge = None
 
     def on_load(self, context):
-        if not callable(getattr(api, "worker_command", None)) or not hasattr(context, "show_workspace"):
-            raise RuntimeError("请使用 DD监控室CE 1.1.2 或更新版本")
+        if context.window is None:
+            return
+        if not callable(getattr(context, "register_local_interactions", None)):
+            raise RuntimeError("请升级至支持本机互动接口的 DD监控室CE")
         self.bridge = Bridge(context, self.entry)
         self.bridge.install()
 
@@ -53,8 +71,6 @@ class Tracker(api.Plugin):
         if not valid:
             return []
         rid = next(iter(valid))
-        if rid not in bridge.rooms:
-            return []
         return [("DD轨迹 · 查看我的互动", lambda: bridge.open(rid))]
 
 
@@ -73,6 +89,8 @@ class Bridge(QObject):
         self.timer.setInterval(1000)
         self.timer.timeout.connect(self.sync)
         self.page = None
+        self.panel = None
+        self.next_presentation = 0
         self.proc = None
         self.running = False
         self.paused = False
@@ -82,9 +100,15 @@ class Bridge(QObject):
         self.failures = 0
         self.blocked = False
         self.root = root_path(entry)
-        self.options = dict(split=64, refresh=3)
+        self.options = dict(split=64, refresh=3, scope="all", mode="page")
+        self.playing = set()
+        self.watch = WatchTimer()
         data = context.setting("options", {})
         if isinstance(data, dict):
+            if data.get("mode") == "panel":
+                self.options["mode"] = "panel"
+            if data.get("scope") in tuple(SCOPES):
+                self.options["scope"] = data["scope"]
             for key, maximum in (("split", 1024), ("refresh", 60)):
                 if isinstance(data.get(key), int) and 1 <= data[key] <= maximum:
                     self.options[key] = data[key]
@@ -95,6 +119,7 @@ class Bridge(QObject):
     def install(self):
         if not self.ctx.register_workspace_control("ddtracker", self.button, priority=25):
             raise RuntimeError("无法注册 DD轨迹功能入口")
+        self.ctx.register_local_interactions(self.record)
         self.ctx.window.installEventFilter(self)
 
     def start(self):
@@ -109,6 +134,8 @@ class Bridge(QObject):
     def eventFilter(self, obj, ev):
         if self.running and obj is self.ctx.window:
             if ev.type() == QEvent.Hide and obj.isHidden():
+                if self.panel:
+                    self.panel.dismiss()
                 self.shutdown()
                 self.key = None
                 self.reset("已隐藏到托盘，采集已停止")
@@ -119,6 +146,8 @@ class Bridge(QObject):
     def toggle(self, checked):
         if checked:
             self.open()
+        elif self.panel and self.panel.isVisible():
+            self.panel.dismiss()
         elif self.page is not None:
             self.page.close()
 
@@ -126,15 +155,31 @@ class Bridge(QObject):
         if self.page is None:
             from .panel import Dashboard
             self.page = Dashboard(self)
-        if not self.ctx.show_workspace(self.page, pause_wall_playback=False):
-            self.button.setChecked(False)
-            self.ctx.notify("请先关闭当前功能页，再打开 DD轨迹")
+        if not self.present(self.options["mode"]):
             return
-        self.button.setChecked(True)
         self.sync()
         self.page.update_view()
         self.page.select_room(rid)
         self.query()
+
+    def present(self, mode):
+        floating = mode == "panel"
+        if self.panel and self.panel.isVisible() and not floating:
+            self.panel.dismiss()
+        if floating:
+            if self.panel is None:
+                from .popover import Panel
+                self.panel = Panel(self)
+            if self.page.parentWidget() is not self.panel and self.page.isVisible():
+                self.page.close()
+            self.panel.open()
+        elif not self.ctx.show_workspace(self.page, pause_wall_playback=False):
+            self.button.setChecked(False)
+            self.ctx.notify("请先关闭当前功能页，再打开 DD轨迹")
+            return False
+        self.page.presentation(floating)
+        self.button.setChecked(True)
+        return True
 
     def logging(self, msg):
         self.logs.append(datetime.now().strftime("%H:%M:%S") + "    " + msg)
@@ -145,7 +190,6 @@ class Bridge(QObject):
         self.message = message
         self.account = {}
         self.directory = ""
-        self.states = {}
         self.logs.clear()
         self.seq += 1
         self.previous_version = -1
@@ -158,7 +202,7 @@ class Bridge(QObject):
         self.update_view()
 
     def update_view(self):
-        connected = list(self.states.values()).count("采集中")
+        connected = self.account and not self.paused
         self.button.setProperty("workspaceRunning", bool(connected))
         self.button.update()
         if self.page is not None and self.page.isVisible():
@@ -168,10 +212,9 @@ class Bridge(QObject):
         if not self.running or self.ctx.window.isHidden():
             return
         try:
-            current = host_rooms(self.ctx.window.sidebar.rooms())
-            snap = self.ctx.credentials("bilibili")
-            creds = {k: snap.values.get(k, "") for k in ("SESSDATA", "buvid3")} if snap else {}
-            key = (snap.generation, bool(creds["SESSDATA"])) if snap else (0, False)
+            current = host_rooms(self.ctx.local_bili_rooms())
+            account = self.ctx.local_bili_account()
+            key = (account["generation"], account["uid"]) if account else (0, 0)
         except Exception:
             self.shutdown()
             self.rooms = {}
@@ -183,7 +226,12 @@ class Bridge(QObject):
         if key != self.key:
             self.shutdown()
             self.key = key
+            self.playing.clear()
             self.reset("正在验证 B 站账号…" if key[1] else "请先在监控室登录 B 站")
+        if self.page is not None and self.page.isVisible() and time.monotonic() >= self.next_presentation:
+            self.next_presentation = time.monotonic() + self.options["refresh"]
+            self.page.refresh_material()
+            self.page.refresh_faces()
         if not key[1] or self.blocked:
             if changed:
                 self.update_view()
@@ -191,7 +239,7 @@ class Bridge(QObject):
         now = time.monotonic()
         if self.proc is None:
             if now >= self.retry_at:
-                self.launch(creds)
+                self.launch(account)
         else:
             if changed:
                 self.push_rooms()
@@ -204,10 +252,33 @@ class Bridge(QObject):
                 self.send("ping")
                 self.ping_at = now
             if now >= self.next_query and self.page is not None and self.page.isVisible():
-                if self.page.version != self.previous_version or self.page.day != datetime.now().date():
+                if self.page.version != self.previous_version or self.page.day != datetime.now(TZ).date():
                     self.query()
 
-    def launch(self, creds):
+        playing = {rid for rid, room in current.items() if room["playing"]}
+        if self.proc and not self.paused:
+            selected = {rid: current[rid] for rid in playing if eligible(self.options["scope"], current[rid])}
+            wall_ms = time.time_ns() // 1_000_000
+            self.watch.sample(selected, time.monotonic_ns() // 1_000_000, wall_ms)
+            if now - self.watch.saved_at >= 30:
+                self.flush_watch()
+            for rid in selected.keys() - self.playing:
+                self.send("local", data=dict(room_id=rid, kind="entry", ts=wall_ms,
+                                             uid=key[1], generation=key[0]))
+        # A brief hide, reconnect or pause is not a new room selection.
+        self.playing = playing | {rid for rid in self.playing if current.get(rid, {}).get("wall")}
+
+    def record(self, event):
+        if not self.running or self.paused or self.ctx.window.isHidden():
+            return
+        self.sync()
+        if not self.proc or self.blocked or (event["generation"], event["uid"]) != self.key:
+            return
+        rid = int(event["room_id"])
+        if eligible(self.options["scope"], self.rooms.get(rid, {})):
+            self.send("local", data=event)
+
+    def launch(self, account):
         self.inbox = bytearray()
         self.message = "正在连接采集进程…"
         self.update_view()
@@ -217,14 +288,15 @@ class Bridge(QObject):
         self.proc = p
         env = QProcessEnvironment.systemEnvironment()
         env.insert("PYTHONDONTWRITEBYTECODE", "1")
+        cmd = worker_program(cmd, env)
         p.setProcessEnvironment(env)
         p.setStandardErrorFile(QProcess.nullDevice())
         p.readyReadStandardOutput.connect(lambda: self.read(p))
         p.finished.connect(lambda *_: self.finished(p))
         p.errorOccurred.connect(lambda err: self.finished(p) if err == QProcess.FailedToStart else None)
         p.start(cmd, args)
-        self.send("init", parent=os.getpid(), credentials=creds, rooms=list(self.rooms.values()),
-                  paused=self.paused, root=self.root, split=self.options["split"])
+        self.send("init", parent=os.getpid(), account=account, rooms=list(self.rooms.values()),
+                  root=self.root, split=self.options["split"])
 
     def retry(self, msg):
         self.failures += 1
@@ -232,7 +304,6 @@ class Bridge(QObject):
         self.retry_at = time.monotonic()+delay
         self.message = "%s，%s 秒后重试" % (msg, delay)
         self.logging(self.message)
-        self.states = {}
         self.account = {}
         self.directory = ""
         self.seq += 1
@@ -248,11 +319,18 @@ class Bridge(QObject):
         if self.proc is not p:
             return
         self.proc = None
+        self.watch = WatchTimer()
         p.deleteLater()
         if self.running and not self.blocked:
             self.retry("采集进程已停止")
 
+    def flush_watch(self):
+        if self.proc and self.watch.pending:
+            self.send("watch", rows=self.watch.drain())
+
     def shutdown(self):
+        self.flush_watch()
+        self.watch = WatchTimer()
         p = self.proc
         if p is None:
             return
@@ -276,6 +354,9 @@ class Bridge(QObject):
         if self.page is not None:
             self.page.close()
             self.page.deleteLater()
+        if self.panel:
+            self.panel.dismiss()
+            self.panel.deleteLater()
         self.ctx.unregister_workspace_control("ddtracker")
         self.deleteLater()
 
@@ -290,17 +371,25 @@ class Bridge(QObject):
             self.send("query", seq=self.seq, **self.page.filters())
 
     def push_rooms(self):
-        self.send("sync", rooms=list(self.rooms.values()), paused=self.paused)
+        self.send("sync", rooms=list(self.rooms.values()))
 
     def pause(self):
+        self.flush_watch()
+        self.watch = WatchTimer()
         self.paused = not self.paused
-        self.push_rooms()
         self.update_view()
 
     def apply_settings(self, values):
         self.ctx.set_setting("options", values)
         restart = values["split"] != self.options["split"]
+        changed = values["mode"] != self.options["mode"]
+        if self.options["scope"] != values["scope"]:
+            self.flush_watch()
+            self.watch = WatchTimer()
         self.options = values
+        if changed and self.page is not None and self.page.isVisible():
+            self.present(values["mode"])
+        self.update_view()
         if restart or self.blocked:
             self.key = None
             self.sync()
@@ -310,7 +399,6 @@ class Bridge(QObject):
             self.key = None
             self.sync()
         else:
-            self.send("refresh")
             self.query()
 
     def read(self, p):
@@ -339,9 +427,7 @@ class Bridge(QObject):
             self.failures = 0
             self.query()
         elif event == "status":
-            self.states = {int(k): v for k, v in msg["states"].items()}
             self.previous_version = msg["version"]
-            self.paused = msg["paused"]
         elif event in ("expired", "blocked"):
             self.reset(msg["message"])
             self.blocked = True
@@ -359,14 +445,8 @@ class Bridge(QObject):
             return
         elif event == "report":
             self.exporting = False
-            path = msg.get("path")
-            if path and self.directory and Path(path).resolve().is_relative_to(
-                    (Path(self.directory)/"reports").resolve()) and Path(path).suffix == ".html":
-                self.logging("报告已生成 · " + path)
-                if not QDesktopServices.openUrl(QUrl.fromLocalFile(path)):
-                    self.ctx.notify("报告已生成，请在数据目录的 reports 中打开")
-            else:
-                self.ctx.notify(msg.get("message", "报告生成失败"))
+            if self.page is not None:
+                self.page.report_ready(msg)
         elif event in ("saved", "error", "log"):
             self.logging(msg["message"])
             if event != "log":

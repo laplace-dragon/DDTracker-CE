@@ -1,32 +1,19 @@
-"""DD轨迹 v1.2.3 的直播协议、实付换算、事件去重及本人补录。无外部文件和账号依赖。"""
+"""DD轨迹 v1.2.3 的本机事件、实付换算、事件去重及本人补录。无外部文件和账号依赖。"""
 import base64
 import json
 import math
 import re
-import struct
 import time
 import uuid
-import zlib
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
-import brotli
 from . import bili_pb
 
 
 TZ = timezone(timedelta(hours=8))
-UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-MIXIN = [46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,
-         33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40, 61,
-         26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36,
-         20, 34, 44, 52]
 GUARD = {1: "总督", 2: "提督", 3: "舰长"}
 INTERACT = {1: "进入直播间", 2: "关注了主播", 3: "分享了直播间", 4: "特别关注", 5: "互相关注"}
-
-
-_ENTRY_DEDUPE_MS = 15000
-_entry_seen = {}
 
 
 def _is_entry_event(ev):
@@ -36,45 +23,26 @@ def _is_entry_event(ev):
                 and ev.get("interact") == "进入直播间"))
 
 
-def _entry_dup(ev):
-    """B 站会把一次进入推送成两条相近事件，15 秒内同房间只保留一条。"""
-    if not _is_entry_event(ev):
-        return False
-    key = (ev.get("room"), ev.get("uid"))
-    stamp = int(ev.get("ts") or time.time() * 1000)
-    last = _entry_seen.get(key)
-    _entry_seen[key] = stamp
-    if len(_entry_seen) > 2000:
-        cutoff = stamp - 60000
-        for k, t in list(_entry_seen.items()):
-            if t < cutoff:
-                _entry_seen.pop(k, None)
-    return last is not None and 0 <= stamp - last <= _ENTRY_DEDUPE_MS
-
-
-def pack(op, body=b"", proto=1):
-    return struct.pack(">IHHII", 16 + len(body), 16, proto, op, 1) + body
-
-
-def unpack(data, depth=0):
-    if depth > 4:
-        return []
-    out, off = [], 0
-    while off + 16 <= len(data):
-        plen, hlen, proto, op, _ = struct.unpack(">IHHII", data[off:off + 16])
-        if plen < hlen or hlen < 16 or plen + off > len(data):
-            break
-        body = data[off + hlen:off + plen]
-        off += plen
-        if proto in (2, 3):
-            try:
-                raw = zlib.decompress(body) if proto == 2 else brotli.decompress(body)
-            except Exception:
-                continue
-            out.extend(unpack(raw, depth + 1))
-        else:
-            out.append((op, body))
-    return out
+def local_event(data, account):
+    if (data["uid"], data["generation"]) != (account["uid"], account["generation"]):
+        raise ValueError("账号已变更")
+    row = dict(uid=account["uid"], uname=account["uname"], room=int(data["room_id"]),
+               ts=int(data["ts"]), src="local")
+    kind = data["kind"]
+    if kind == "danmu":
+        row.update(cmd="DANMU_MSG", text=data["text"])
+    elif kind == "entry":
+        row.update(cmd="INTERACT_WORD", interact="进入直播间")
+    elif kind == "like":
+        row.update(cmd="LIKE_INFO_V3_CLICK", text="点赞 × %d" % data["quantity"], num=data["quantity"])
+    elif kind == "gift":
+        row.update(cmd="SEND_GIFT", gift=data["text"], num=data["quantity"],
+                   total_coin=data["coins"], free=int(not data["coins"]))
+    elif kind == "sc":
+        row.update(cmd="SUPER_CHAT_MESSAGE", text=data["text"], price=data["coins"] / 1000)
+    else:
+        raise ValueError("未知本机操作")
+    return row
 
 
 def pick(fields, num, kind, text=False):
@@ -315,7 +283,9 @@ def _collapse_exact(events):
             if ident not in (None, "", "0", 0):
                 key = (event.get("uid"), event.get("room"), cmd, manual, str(ident))
                 prior = transactions.get(key)
-                if prior is None or (prior.get("jpn") and not event.get("jpn")):
+                has_payment = (cmd == "GUARD_BUY" and event.get("paid_price") is not None
+                               and prior is not None and prior.get("paid_price") is None)
+                if prior is None or has_payment or (prior.get("jpn") and not event.get("jpn")):
                     transactions[key] = event
             else:
                 paid.append(event)
@@ -429,14 +399,34 @@ def _guard_toast_info(event):
 
 def _apply_local_guard_toast_prices(events):
     """把本地 USER_TOAST_MSG 携带的实际上舰价格配对回 GUARD_BUY。"""
+    def order_id(row):
+        value = row.get("payflow_id")
+        return "" if value in (None, "", 0, "0") else str(value)
+
+    def group(row):
+        try:
+            quantity = max(1, int(row.get("num") or 1))
+        except (TypeError, ValueError):
+            quantity = 1
+        return (row.get("room"), row.get("uid"), row.get("collector_run") or "",
+                row.get("guard"), quantity)
+
+    # Reserve identified payments before trying the time fallback. An earlier
+    # anonymous purchase must not consume another order's notification.
+    orders = {(group(e), order_id(e)) for e in events
+              if e.get("cmd") == "GUARD_BUY" and e.get("src") == "live" and order_id(e)}
+    exact = {}
     toasts = defaultdict(list)
     for event in events:
         info = _guard_toast_info(event)
         if not info:
             continue
-        key = (info["room"], info["uid"], info["collector_run"],
-               info["guard"], info["num"])
-        toasts[key].append(info)
+        key = group(info)
+        order = order_id(info)
+        if (key, order) in orders:
+            exact.setdefault((key, order), info)
+        else:
+            toasts[key].append(info)
     for values in toasts.values():
         values.sort(key=lambda item: item["ts"])
 
@@ -448,38 +438,38 @@ def _apply_local_guard_toast_prices(events):
                 or event.get("paid_price") is not None):
             out.append(event)
             continue
-        try:
-            quantity = max(1, int(event.get("num") or 1))
-        except (TypeError, ValueError):
-            quantity = 1
-        key = (event.get("room"), event.get("uid"),
-               event.get("collector_run") or "", event.get("guard"), quantity)
-        stamp = int(event.get("ts") or 0)
-        match, best_diff = None, None
-        for info in toasts.get(key, []):
-            identity = (key, info["ts"], info["paid_price"], info["payflow_id"])
-            if identity in used:
-                continue
-            diff = abs(info["ts"] - stamp)
-            if diff <= 3000 and (best_diff is None or diff < best_diff):
-                match, best_diff = info, diff
+        key, order = group(event), order_id(event)
+        match = exact.get((key, order))
+        if match is None:
+            stamp = int(event.get("ts") or 0)
+            best_diff = 3001
+            for info in toasts.get(key, []):
+                if order and order_id(info):
+                    continue  # Both orders are known and different.
+                identity = (key, info["ts"], info["paid_price"], order_id(info))
+                if identity in used:
+                    continue
+                diff = abs(info["ts"] - stamp)
+                if diff < best_diff:
+                    match, best_diff = info, diff
         if not match:
             out.append(event)
             continue
-        identity = (key, match["ts"], match["paid_price"], match["payflow_id"])
-        used.add(identity)
+        used.add((key, match["ts"], match["paid_price"], order_id(match)))
         merged = dict(event)
         merged["gross_price"] = float(event.get("price") or 0)
         merged["paid_price"] = match["paid_price"]
         merged["paid_price_src"] = "USER_TOAST_MSG"
-        if match["payflow_id"]:
+        if not order and order_id(match):
             merged["payflow_id"] = match["payflow_id"]
         out.append(merged)
     return out
 
 
 def dedupe_events(events):
-    # 本插件只有实时事件和主动补录。确认独立的补录不参与跨来源合并。
+    # 本机回执各代表一次成功操作，同文同价的两笔订单也应分别统计。
+    if all(e.get("src") in ("local", "manual") for e in events):
+        return sorted(events, key=lambda e: e["ts"])
     events = _apply_local_guard_toast_prices(events)
     events = [e for e in events if e.get("cmd") not in ("USER_TOAST_MSG", "GIFT_POPUP")]
     return _collapse_entries(_collapse_sc(_collapse_exact(events)))

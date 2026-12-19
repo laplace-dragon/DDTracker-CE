@@ -4,11 +4,11 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 import json
 import os
+import sqlite3
 import threading
 import time
 
-from . import collector as C
-from . import events as E
+from . import events as E, watch
 from .library import Library
 from .rooms import host_rooms
 
@@ -70,20 +70,14 @@ def watch_parent(pid):
 
 
 class Session:
-    def __init__(self, init, bili, output=send):
+    def __init__(self, init, output=send):
         self.options = init
-        self.bili = bili
         self.output = output
         self.library = None
-        self.account = {}
+        self.account = init["account"]
         self.rooms = {}
-        self.states = {}
-        self.watchers = {}
         self.background = set()
         self.active = True
-        self.paused = bool(init.get("paused"))
-        self.expires = asyncio.Event()
-        self.refresh = asyncio.Event()
         self.analysis = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tracker")
         self.query_task = None
         self.last_query = None
@@ -106,95 +100,14 @@ class Session:
     def names(self):
         return {**self.library.names, **{rid: r["uname"] for rid, r in self.rooms.items()}}
 
-    def update(self, rows, paused=False):
-        self.paused = paused
-        self.rooms = host_rooms(rows)
-        self.reconcile()
-        self.dirty = True
-
-    def reconcile(self):
-        wanted = {rid for rid, r in self.rooms.items() if r["live"] is True or
-                  (r["live"] is None and rid in self.watchers)}
-        if not self.active or self.paused or not self.library or self.expires.is_set():
-            wanted.clear()
-        for rid in set(self.watchers) - wanted:
-            self.watchers.pop(rid).cancel()
-            self.states.pop(rid, None)
-            self.output("log", message="房间 %d 已停止采集" % rid)
-        for rid in sorted(wanted - set(self.watchers)):
-            self.states[rid] = "等待连接"
-            self.watchers[rid] = self.start(self.subscribe(rid))
-        self.publish_status()
-
-    def publish_status(self):
-        self.output("status", states=self.states.copy(), paused=self.paused,
-                    version=len(self.library.raw) if self.library else 0)
-
-    async def subscribe(self, rid):
-        owner = asyncio.current_task()
-        def valid():
-            return (self.active and not self.paused and not self.expires.is_set()
-                    and rid in self.rooms and self.watchers.get(rid) is owner)
-
-        def status(message):
-            if valid():
-                self.states[rid] = message
-                self.output("log", message="房间 %d · %s" % (rid, message))
-                self.publish_status()
-
-        def accept(e):
-            if (not valid() or e.get("uid") != self.library.uid or e.get("room") != rid
-                    or not e.get("cmd") or e["cmd"] == "GIFT_POPUP" or E._entry_dup(e)):
-                return
-            try:
-                self.library.append(e, self.rooms[rid]["uname"])
-                self.dirty = True
-            except OSError:
-                self.paused = True
-                self.reconcile()
-                self.output("error", message="无法追加记录，已暂停。请检查磁盘空间与目录权限。")
-        await C.watch(self.bili, rid, status, accept, self.expires.set)
-
-    async def verify(self):
-        while self.active and not self.expires.is_set():
-            self.refresh.clear()
-            try:
-                account = await self.bili.identity()
-            except C.LoginExpired:
-                self.expires.set()
-                return
-            except Exception as exc:
-                delay = 300 if isinstance(exc, C.RetryLater) else 30
-                self.output("notice", message="暂时无法验证账号，%d 秒后重试" % delay)
-            else:
-                avatar = account.pop("avatar", "")
-                if self.library is None:
-                    try:
-                        self.library = await self.compute(Library, self.options["root"], account["uid"],
-                                                          self.options.get("split", 64))
-                    except (ValueError, OSError, RuntimeError) as exc:
-                        self.output("blocked", message=str(exc) if isinstance(exc, RuntimeError)
-                                    else "无法打开数据目录，请检查路径、权限及磁盘空间")
-                        return
-                    if self.library.bad_lines:
-                        self.output("log", message="忽略 %d 条不完整记录，原文件已保留" % self.library.bad_lines)
-                self.account.update(account)
-                self.output("account", account=self.account, directory=str(self.library.directory))
-                self.reconcile()
-                try:
-                    self.account.update(await self.bili.assets())
-                except C.LoginExpired:
-                    self.expires.set()
-                    return
-                except Exception:
-                    self.output("log", message="未取得直播资产，采集不受影响")
-                if avatar and not self.account.get("_avatar_data_uri"):
-                    with suppress(Exception):
-                        self.account["_avatar_data_uri"] = await self.bili.avatar(avatar)
-                self.output("account", account=self.account, directory=str(self.library.directory))
-                delay = 300
-            with suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(self.refresh.wait(), delay)
+    def record(self, data):
+        try:
+            event = E.local_event(data, self.account)
+            room = self.rooms.get(event["room"], {})
+            self.library.append(event, room.get("uname") or str(event["room"]))
+            self.dirty = True
+        except (ValueError, KeyError, TypeError, OSError):
+            self.output("error", message="写入失败，请检查账号、目录和磁盘空间")
 
     async def query(self):
         # 跳页和输入搜索期间只保留最后一个请求。
@@ -206,8 +119,9 @@ class Session:
 
     async def export(self, msg):
         try:
-            path = await self.compute(self.library.export, dict(self.account), self.names(), msg.get("period"))
-            self.output("report", path=path)
+            page = await self.compute(self.library.export, dict(self.account), self.names(),
+                                      msg.get("period"), msg.get("value"))
+            self.output("report", **page)
         except Exception as exc:
             self.output("report", message="生成报告失败 · " + type(exc).__name__)
         finally:
@@ -219,17 +133,17 @@ class Session:
             event = E.manual_event(msg["data"], self.library.uid, account["uname"])
             rid = event["room"]
             if rid not in self.rooms:
-                raise ValueError("只能补录监控室已添加的 B 站房间")
+                raise ValueError("只能补录关注列表或画面墙中的 B 站房间")
             if not msg.get("confirmed"):
                 found = await self.compute(lambda: E.find_manual_duplicates(event, self.library.snapshot()))
                 if found:
                     self.output("duplicate", data=msg["data"], count=len(found))
                     return
-            if rid not in self.rooms or self.expires.is_set() or not self.active:
+            if rid not in self.rooms or not self.active:
                 raise ValueError("房间或账号已变更，未写入")
             self.library.append(event, self.rooms[rid]["uname"])
+            self.output("status", version=len(self.library.raw))
             self.output("saved", message="已保存补录")
-            self.dirty = True
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
             self.output("error", message=str(exc) if isinstance(exc, ValueError) else "补录信息无效")
         except OSError:
@@ -238,9 +152,14 @@ class Session:
     def handle(self, msg):
         op = msg.get("op")
         if op == "sync":
-            self.update(msg["rooms"], bool(msg.get("paused")))
-        elif op == "refresh":
-            self.refresh.set()
+            self.rooms = host_rooms(msg["rooms"])
+        elif self.library and op == "watch":
+            try:
+                watch.save(self.library.directory, msg["rows"])
+            except (sqlite3.Error, OSError, OverflowError):
+                self.output("error", message="观看时长写入失败，请检查数据目录和磁盘空间")
+        elif op == "local":
+            self.record(msg["data"])
         elif op == "ping":
             self.output("pong")
         elif self.library and op == "query":
@@ -254,21 +173,26 @@ class Session:
             self.start(self.export(msg))
 
     async def serve(self, queue):
-        self.update(self.options["rooms"], self.paused)
-        self.start(self.verify())
-        while not self.expires.is_set():
-            try:
-                msg = await asyncio.wait_for(queue.get(), timeout=0.45)
-            except asyncio.TimeoutError:
-                msg = {}
-            if self.expires.is_set() or msg.get("op") == "stop":
+        self.rooms = host_rooms(self.options["rooms"])
+        try:
+            self.library = await self.compute(Library, self.options["root"], self.account["uid"],
+                                              self.options.get("split", 64))
+        except (ValueError, OSError, RuntimeError) as exc:
+            self.output("blocked", message=str(exc) if isinstance(exc, RuntimeError)
+                        else "无法打开数据目录，请检查路径、权限及磁盘空间")
+            return
+        if self.library.bad_lines:
+            self.output("log", message="忽略 %d 条不完整记录，原文件已保留" % self.library.bad_lines)
+        self.output("account", account=self.account, directory=str(self.library.directory))
+        self.output("status", version=len(self.library.raw))
+        while True:
+            msg = await queue.get()
+            if msg.get("op") == "stop":
                 break
             self.handle(msg)
-            if self.dirty and self.library:
+            if self.dirty:
                 self.dirty = False
-                self.publish_status()
-        if self.expires.is_set():
-            self.output("expired", message="B 站登录已失效，请在监控室重新登录")
+                self.output("status", version=len(self.library.raw))
 
     async def close(self):
         self.active = False
@@ -277,7 +201,6 @@ class Session:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        await self.bili.close()
         if self.library:
             self.library.close()
         self.analysis.shutdown(wait=False, cancel_futures=True)
@@ -290,10 +213,10 @@ async def main():
     if init.get("op") != "init" or init.get("parent") != os.getppid():
         return
     threading.Thread(target=watch_parent, args=(init["parent"],), daemon=True).start()
-    if not init.get("credentials", {}).get("SESSDATA"):
+    if not init.get("account", {}).get("uid"):
         send("expired", message="请先登录监控室的 B 站账号")
         return
-    session = Session(init, C.Bili(init.pop("credentials")))
+    session = Session(init)
     try:
         await session.serve(queue)
     finally:
