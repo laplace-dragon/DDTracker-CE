@@ -4,7 +4,7 @@
 
 import json
 from collections import Counter, defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 TZ = timezone(timedelta(hours=8))
 WEEK = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
@@ -28,9 +28,9 @@ display:flex;align-items:center;justify-content:center;font-size:30px}
 .note{color:var(--dim);font-size:12px;margin-top:12px}
 h2{font-size:15px;margin:26px 0 12px;color:var(--dim);font-weight:600;letter-spacing:.6px}
 .grid{display:grid;grid-template-columns:repeat(6,1fr);gap:14px}
-.grid.five{grid-template-columns:repeat(5,1fr)}
 @media(max-width:1000px){.grid{grid-template-columns:repeat(3,1fr)}}
-@media(max-width:1000px){.grid.five{grid-template-columns:repeat(3,1fr)}}
+@media(max-width:720px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.card.watch .v{font-size:20px;font-variant-numeric:tabular-nums}
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:15px 16px 12px;
 position:relative;overflow:hidden}
 .card .k{color:var(--dim);font-size:12.5px;margin-bottom:6px}
@@ -57,7 +57,7 @@ color:var(--dim);font:inherit;font-size:12px;padding:5px 12px;cursor:pointer}
 .money-room-filter{display:flex;align-items:center;gap:6px;color:var(--dim);font-size:12px;margin-left:auto}
 .money-room-filter select{border:1px solid var(--line);border-radius:8px;background:var(--card2);
 color:var(--fg);padding:5px 9px;max-width:260px}
-.money-pager{display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:10px;flex-wrap:wrap}
+.money-pager{display:none;align-items:center;justify-content:flex-end;gap:8px;margin-top:10px;flex-wrap:wrap}
 .money-pager button{border:1px solid var(--line);border-radius:8px;background:var(--card2);
 color:var(--fg);font:inherit;font-size:12px;padding:6px 12px;cursor:pointer}
 .money-pager button:disabled{opacity:.35;cursor:default}
@@ -146,14 +146,16 @@ def card(k, v, unit, sub, cls=""):
             % (cls, esc(k), esc(v), esc(unit), esc(sub)))
 
 
-def daily_series(events, start, end):
+def daily_series(events, start, end, *, hourly=False):
     """按日聚合：弹幕 / 其他互动 / 付费金额。"""
     if start > end:
         start = end
-    days = (end - start).days + 1
+    step = timedelta(hours=1) if hourly else timedelta(days=1)
+    days = (end - start) // step + 1
     danmu, other, paid = defaultdict(int), defaultdict(int), defaultdict(float)
     for e in events:
-        d = datetime.fromtimestamp((e.get("ts") or 0) / 1000.0, TZ).date()
+        stamp = datetime.fromtimestamp((e.get("ts") or 0) / 1000.0, TZ)
+        d = stamp.replace(minute=0, second=0, microsecond=0) if hourly else stamp.date()
         if d < start:
             continue
         if e.get("cmd") == "DANMU_MSG":
@@ -166,7 +168,7 @@ def daily_series(events, start, end):
         elif (str(e.get("cmd") or "").startswith("INTERACT_WORD")
               and e.get("interact") != "进入直播间"):
             other[d] += 1
-    xs = [start + timedelta(days=i) for i in range(days)]
+    xs = [start + step * i for i in range(days)]
     return xs, [danmu[d] for d in xs], [other[d] for d in xs], [paid[d] for d in xs]
 
 
@@ -191,10 +193,10 @@ def svg_trend(xs, danmu, other, paid, interactive=False):
         pts.append("%.1f,%.1f" % (cx, PT + ih - paid[i] / mtop * ih))
         if i % max(1, len(xs) // 14) == 0:
             labels.append('<text x="%.1f" y="%d" fill="#8b949e" font-size="10" text-anchor="middle">%s</text>'
-                          % (cx, H - 12, x.strftime("%m-%d")))
+                          % (cx, H - 12, x.strftime("%H:%M" if isinstance(x, datetime) else "%m-%d")))
         hov.append('<rect class="hoverband" x="%.1f" y="%d" width="%.1f" height="%d" fill="transparent" '
                    'data-tip="%s｜弹幕 %d 条 · 其他互动 %d 次 · 付费 ¥%.1f"/>'
-                   % (PL + step * i, PT, step, ih, x.strftime("%Y-%m-%d"), danmu[i], other[i], paid[i]))
+                   % (PL + step * i, PT, step, ih, x.strftime("%Y-%m-%d %H:00" if isinstance(x, datetime) else "%Y-%m-%d"), danmu[i], other[i], paid[i]))
     grid = []
     for k in range(5):
         y = PT + ih * k / 4
@@ -442,12 +444,12 @@ def money_panel(events, room_names):
         else:
             kind_key, kind, content = "sc", "醒目留言", short(e.get("text") or "", 36)
         rows.append("<tr class='money-row' data-money-kind='%s' data-money-room='%s'><td>%s</td>"
-                    "<td><div class='ch'>%s</div><div class='sub'>%s</div></td>"
+                    "<td><div class='ch' data-channel='%s'>%s</div><div class='sub'>%s</div></td>"
                     "<td>%s</td><td>%s</td><td class='num2 amt'>¥%.2f</td></tr>"
-                    % (kind_key, rid, fmt_dt(e.get("ts")), esc(name), esc(e.get("area") or ""),
+                    % (kind_key, rid, fmt_dt(e.get("ts")), int(rid), esc(name), esc(e.get("area") or ""),
                        esc(kind), esc(content), e.get("_yuan") or 0.0))
     out.append("<div class='panel' id='moneyDetail'><div class='head'><div class='t'>付费明细</div>"
-               "<div class='s'>按时间倒序 · 每页 100 条 · %d 笔</div></div>"
+               "<div class='s' id='moneyCount'>按时间倒序 · %d 笔</div></div>"
                "<div class='money-filter' id='moneyFilter'>"
                "<button class='on' data-money-kind='all'>全部</button>"
                "<button data-money-kind='gift'>礼物 %d</button>"
@@ -555,12 +557,12 @@ def channel_panel(events, room_names, medal_names=None):
         medal_cell = (esc(medal_name) if medal_name
                       else ("未记录" if s["medal_level"] else "—"))
         level_cell = ("LV%d" % s["medal_level"]) if s["medal_level"] else "—"
-        rows.append("<tr><td><div class='ch'>%s</div><div class='sub'>%s</div></td>"
+        rows.append("<tr><td><div class='ch' data-channel='%s'>%s</div><div class='sub'>%s</div></td>"
                     "<td>%s</td><td class='num2'>%s</td>"
                     "<td class='num2'>%d</td><td class='num2'>%.1f%%</td>"
                     "<td class='num2'>%d</td><td class='num2'>%d</td>%s"
                     "<td class='num2'>%d</td><td>%s</td></tr>"
-                    % (esc(name), esc(s["area"]), medal_cell, level_cell,
+                    % (int(rid), esc(name), esc(s["area"]), medal_cell, level_cell,
                        s["n"], s["n"] * 100.0 / total_n,
                        s["danmu"], s["entry"], pay_cell, len(s["sessions"]), fmt_dt(s["last"])))
     out.append("<div class='panel'><div class='head'><div class='t'>全部频道</div>"
@@ -732,12 +734,40 @@ def dwell_panel(events, room_names):
     return "".join(out)
 
 
-def period_catalog(events, now=None):
+def watch_time(ms):
+    if not ms:
+        return "—"
+    if ms < 1000:
+        return "不足 1 秒"
+    minutes, seconds = divmod(ms // 1000, 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}:{minutes:02}:{seconds:02}"
+
+
+def watch_panel(durations, names):
+    if not durations:
+        return ""
+    rows = []
+    for rid, ms in sorted(durations.items(), key=lambda item: -item[1]):
+        if rid:
+            rows.append("<tr><td><div class='ch' data-channel='%d'>%s</div></td>"
+                        "<td>%d</td><td class='num2'>%s</td></tr>"
+                        % (rid, esc(names.get(rid) or rid), rid, watch_time(ms)))
+    return ("<div class='panel'><div class='head'><div class='t'>各主播观看时长</div>"
+            "<div class='s'>本机可见播放 · 多房间分别累计</div></div>"
+            "<div class='scrollbox'><table><thead><tr><th>主播</th><th>房间号</th>"
+            "<th class='num2'>时长（时:分:秒）</th></tr></thead><tbody>%s</tbody></table></div></div>"
+            % "".join(rows))
+
+
+def period_catalog(events, now=None, watch_days=()):
     now = now or datetime.now(TZ)
     event_dates = [
         datetime.fromtimestamp((e.get("ts") or 0) / 1000.0, TZ)
         for e in events if e.get("ts")
     ]
+    if watch_days:
+        event_dates.append(datetime.fromisoformat(watch_days[0]).replace(tzinfo=TZ))
     earliest = min(event_dates) if event_dates else now
     months = []
     cursor = earliest.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
@@ -752,8 +782,24 @@ def period_catalog(events, now=None):
     return list(reversed(months)), list(reversed(years))
 
 
-def _period_range(period, value, now):
-    if period == "month":
+def monday(day):
+    return day - timedelta(days=day.weekday())
+
+
+def week_label(start):
+    return "%s 至 %s" % (start, start + timedelta(days=6))
+
+
+def period_range(period, value, now):
+    """Beijing calendar interval, including the last available millisecond."""
+    if period in ("day", "week"):
+        day = date.fromisoformat(value) if value else now.date()
+        if period == "week":
+            day = monday(day)
+        start = datetime(day.year, day.month, day.day, tzinfo=TZ)
+        end = start + timedelta(days=7 if period == "week" else 1)
+        label = "周报 · " + week_label(day) if period == "week" else "日报 · " + day.isoformat()
+    elif period == "month":
         key = value or now.strftime("%Y-%m")
         year, month = [int(x) for x in key.split("-", 1)]
         start = datetime(year, month, 1, tzinfo=TZ)
@@ -773,12 +819,13 @@ def _period_range(period, value, now):
 
 def render_period(events, account, room_names, my_uid, period="career",
                   period_value=None, month_options=None, year_options=None,
-                  medal_names=None):
-    now = datetime.now(TZ)
-    range_start, range_end, period_label = _period_range(period, period_value, now)
+                  medal_names=None, now=None, calendar_options=(), standalone=False,
+                  watch_days=(), durations=None):
+    now = now or datetime.now(TZ)
+    range_start, range_end, period_label = period_range(period, period_value, now)
     if range_start is not None:
         cutoff = int(range_start.timestamp() * 1000)
-        cutoff_end = int((range_end + timedelta(microseconds=1)).timestamp() * 1000)
+        cutoff_end = int(range_end.timestamp() * 1000) + 1
         events = [e for e in events
                   if cutoff <= (e.get("ts") or 0) < cutoff_end]
     ts = [e["ts"] for e in events if e.get("ts")]
@@ -786,6 +833,11 @@ def render_period(events, account, room_names, my_uid, period="career",
         first = datetime.fromtimestamp(min(ts) / 1000.0, TZ)
     else:
         first = range_start or now
+    if range_start is None and watch_days:
+        first = min(first, datetime.fromisoformat(watch_days[0]).replace(tzinfo=TZ))
+    durations = durations or {}
+    total_ms = durations.get(0, 0)
+    rooms_ms = sum(ms for rid, ms in durations.items() if rid)
     start_date = range_start or first
     end_date = range_end or now
     span = max(1, (end_date.date() - start_date.date()).days + 1)
@@ -845,8 +897,12 @@ def render_period(events, account, room_names, my_uid, period="career",
     else:
         top_pay_room, top_pay = "—", 0.0
     name = account.get("uname") or "未知用户"
-    w = account.get("wealth_info") or {}
-    xs, dm, ot, pd = daily_series(events, start_date.date(), end_date.date())
+    if period == "day":
+        xs, dm, ot, pd = daily_series(events, start_date.replace(minute=0, second=0, microsecond=0),
+                                      end_date, hourly=True)
+    else:
+        xs, dm, ot, pd = daily_series(events, start_date.date(), end_date.date())
+    stamp_format = "%Y.%m.%d %H:%M:%S" if period in ("day", "week") else "%Y.%m.%d"
     interactive_trend = period == "career"
     trend = svg_trend(xs, dm, ot, pd, interactive=interactive_trend)
     trend_script = (career_trend_script(xs, dm, ot, pd)
@@ -882,16 +938,30 @@ def render_period(events, account, room_names, my_uid, period="career",
         "<a class='%s' href='%s'>%s</a>"
         % ("on" if key == period else "", href, label)
         for key, href, label in (
+            ("day", "live_report-day.html", "日报"),
+            ("week", "live_report-week.html", "周报"),
             ("month", "live_report-month.html", "月"),
             ("year", "live_report-year.html", "年"),
             ("career", "live_report.html", "生涯"),
         )
     )
-    catalog_months, catalog_years = period_catalog(events, now)
-    month_options = month_options or catalog_months
-    year_options = year_options or catalog_years
+    if standalone:
+        month_options = year_options = ()
+    elif period in ("month", "year") and (not month_options or not year_options):
+        month_options, year_options = period_catalog(events, now)
     selector = ""
-    if period == "month":
+    if period in ("day", "week"):
+        selected = range_start.date()
+        options = "".join(
+            "<option value='live_report-%s-%s.html'%s>%s</option>"
+            % (period, key, " selected" if key == selected else "",
+               week_label(key) if period == "week" else key)
+            for key in calendar_options
+        )
+        selector = ("<span class='label'>%s</span>"
+                    "<select onchange='if(this.value)location.href=this.value'>%s</select>"
+                    % ("选择日期" if period == "day" else "选择周", options))
+    elif period == "month":
         selected = period_value or now.strftime("%Y-%m")
         options = "".join(
             "<option value='live_report-month-%s.html'%s>%s年%s月</option>"
@@ -921,22 +991,24 @@ def render_period(events, account, room_names, my_uid, period="career",
         "<div class='kicker'>互动画像 · %s</div><h1>%s</h1>" % (
             esc(period_label), esc(name)),
         "<div class='pills'><span class='pill'>UID %s</span><span class='pill'>%s - %s</span>"
-        "<span class='pill'>%d 天</span></div>" % (esc(my_uid), start_date.strftime("%Y.%m.%d"),
-                                                   end_date.strftime("%Y.%m.%d"), span),
-        "<div class='note'>只统计本机采集到的记录；进房不等于看完整场。</div>",
+        "<span class='pill'>%s</span></div>" % (esc(my_uid), start_date.strftime(stamp_format),
+            end_date.strftime(stamp_format), "北京时间" if period in ("day", "week") else "%d 天" % span),
+        "<div class='note'>仅含本机记录与手动补录。观看时长按时:分:秒显示，仅统计启用计时后的可见播放。</div>",
         "</div></div>",
         "<div class='periods'><span class='label'>时间分类</span>%s%s</div>"
-        % (period_links, selector),
-        "<h2>总览</h2><div class='grid five'>",
+        % (period_links, selector) if not standalone else "",
+        "<h2>总览</h2><div class='grid'>",
+        card("总观看时长", watch_time(total_ms), "", "同时播放只计一次" if total_ms else "本期无计时记录", "watch"),
         card("弹幕", danmu, "条", "活跃日均 %.1f" % (danmu / max(1, len(days)))),
         card("互动场次", len(sessions), "场", "场均 %.1f 次" % (interact / max(1, len(sessions)))),
         card("活跃天数", len(days), "天", "占所选范围 %.0f%%" % (len(days) * 100.0 / max(1, span))),
         card("打米", money(money_total), "元", "礼物/上舰/醒目留言", "money"),
         card("互动次数", interact, "次", "不含入场"),
-        "</div><div class='grid five' style='margin-top:14px'>",
+        "</div><div class='grid' style='margin-top:14px'>",
+        card("房间合计", watch_time(rooms_ms), "", "各主播时长相加" if rooms_ms else "本期无计时记录", "plain watch"),
         card("最长连续活跃", streak, "天", "按有互动的日期连续计算", "plain"),
         card("常互动时段", best_time, "", "按互动次数统计", "plain"),
-        card("常看频道", top_room, "", "%d 次互动" % most_room, "plain"),
+        card("记录最多频道", top_room, "", "%d 条记录（含进房）" % most_room, "plain"),
         card("弹幕占比", "%.0f%%" % (danmu * 100.0 / max(1, interact)), "", "弹幕在互动中的占比", "plain"),
         card("消费最多频道", top_pay_room, "", "¥%.2f" % top_pay, "plain"),
         "</div>",
@@ -963,13 +1035,7 @@ def render_period(events, account, room_names, my_uid, period="career",
         "<div class='tabpane' id='pane-money' style='display:none'>%s</div>"
         % money_panel(events, room_names),
         "<div class='tabpane' id='pane-channels' style='display:none'>%s</div>"
-        % channel_panel(events, room_names, medal_names),
-        "<h2>资产</h2><div class='grid'>",
-        card("B币", account.get("billCoin", "-"), "", "账号余额", "plain"),
-        card("直播等级", account.get("user_level", "-"), "", "亲密度 %s" % account.get("user_intimacy", "-"), "plain"),
-        card("财富等级", w.get("level", "-"), "", "累计 %s 分" % w.get("level_total_score", "-"), "plain"),
-        card("采集记录", len(events), "条", "本机采集所得", "plain"),
-        "</div>",
+        % (watch_panel(durations, room_names) + channel_panel(events, room_names, medal_names)),
         "<div class='note' style='margin-top:22px'>生成于 %s ｜ 数据来自 DD轨迹插件本机采集与手动补录。"
         "不包含未记录的互动。</div>" % now.strftime("%Y-%m-%d %H:%M:%S"),
         "<div id='tip'></div>",
@@ -990,6 +1056,8 @@ def render_period(events, account, room_names, my_uid, period="career",
         "function render(){var list=filtered(),pages=Math.max(1,Math.ceil(list.length/pageSize));",
         "page=Math.max(1,Math.min(page,pages));rows.forEach(function(r){r.style.display='none';});",
         "list.slice((page-1)*pageSize,page*pageSize).forEach(function(r){r.style.display='table-row';});",
+        "document.querySelector('.money-pager').style.display=pages>1?'flex':'none';",
+        "document.getElementById('moneyCount').textContent='按时间倒序 · '+(pages>1?'每页 100 条 · ':'')+list.length+' 笔';",
         "document.getElementById('moneyPageInfo').textContent='第 '+page+' / '+pages+' 页 · '+list.length+' 条';",
         "document.getElementById('moneyPrev').disabled=page<=1;",
         "document.getElementById('moneyNext').disabled=page>=pages;",
@@ -1040,23 +1108,66 @@ def render_period(events, account, room_names, my_uid, period="career",
     return "".join(html)
 
 
-def render_pages(events, account, room_names, my_uid, medal_names=None):
-    """生成可选月份、年份和生涯报告页面。"""
-    now = datetime.now(TZ)
+def preview(events, account, room_names, uid, period, value=None, medal_names=None, now=None,
+            watch_days=(), durations=None):
+    """Render only the requested period. The host owns period navigation."""
+    now = now.astimezone(TZ) if now else datetime.now(TZ)
+    last_ms = int(now.timestamp() * 1000)
+    events = [e for e in events if e["ts"] <= last_ms]
+    if period in ("day", "week"):
+        days = {datetime.fromtimestamp(e["ts"] / 1000, TZ).date() for e in events}
+        days.update(date.fromisoformat(day) for day in watch_days)
+        days.add(now.date())
+        if period == "week":
+            days = {monday(day) for day in days}
+        options = [(day.isoformat(), week_label(day) if period == "week" else day.isoformat())
+                   for day in sorted(days, reverse=True)]
+    elif period in ("month", "year"):
+        months, years = period_catalog(events, now, watch_days)
+        options = [(key, key) for key in (months if period == "month" else years)]
+    elif period == "career":
+        options = []
+    else:
+        raise ValueError("invalid report period")
+    if value and value not in dict(options):
+        raise ValueError("invalid report date")
+    key = value or (options[0][0] if options else None)
+    html = render_period(events, account, room_names, uid, period, key, medal_names=medal_names,
+                         now=now, standalone=True, watch_days=watch_days, durations=durations)
+    return dict(period=period, key=key, options=options, html=html)
+
+
+def render_pages(events, account, room_names, my_uid, medal_names=None, *, now=None):
+    """All pages share a single Beijing timestamp."""
+    now = now.astimezone(TZ) if now else datetime.now(TZ)
+    last_ms = int(now.timestamp() * 1000)
+    events = [e for e in events if e["ts"] <= last_ms]
     months, years = period_catalog(events, now)
-    pages = {
-        "live_report.html": render_period(
-            events, account, room_names, my_uid, "career",
-            medal_names=medal_names),
-    }
+    pages = {"live_report.html": render_period(
+        events, account, room_names, my_uid, medal_names=medal_names, now=now)}
+    # Only build historical pages for dates with activity. Group once instead of
+    # scanning the whole archive for every day and every week.
+    by_day, by_week = defaultdict(list), defaultdict(list)
+    for event in events:
+        day = datetime.fromtimestamp(event["ts"] / 1000, TZ).date()
+        by_day[day].append(event)
+        by_week[monday(day)].append(event)
+    for period, groups, current in (("day", by_day, now.date()), ("week", by_week, monday(now.date()))):
+        groups.setdefault(current, [])
+        keys = sorted(groups, reverse=True)
+        for key in keys:
+            pages["live_report-%s-%s.html" % (period, key)] = render_period(
+                groups[key], account, room_names, my_uid, period, key.isoformat(),
+                medal_names=medal_names, now=now, calendar_options=keys)
+        pages["live_report-%s.html" % period] = pages["live_report-%s-%s.html" % (period, current)]
     for key in months:
         pages["live_report-month-%s.html" % key] = render_period(
             events, account, room_names, my_uid, "month", key, months, years,
-            medal_names)
+            medal_names, now=now)
     for key in years:
         pages["live_report-year-%s.html" % key] = render_period(
             events, account, room_names, my_uid, "year", key, months, years,
-            medal_names)
+            medal_names, now=now)
     pages["live_report-month.html"] = pages[
         "live_report-month-%s.html" % now.strftime("%Y-%m")]
     pages["live_report-year.html"] = pages[
